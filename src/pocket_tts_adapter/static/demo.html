@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>pocket-tts-adapter</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; }
+  .spinner { animation: spin 1s linear infinite; }
+  @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+</style>
+</head>
+<body class="bg-gray-50 min-h-screen">
+<div class="max-w-xl mx-auto p-4 space-y-4">
+  <h1 class="text-xl font-bold text-center">pocket-tts-adapter</h1>
+
+  <div class="bg-white p-4 rounded-lg shadow space-y-3">
+    <h2 class="font-semibold">Voices</h2>
+    <ul id="voice-list" class="text-sm divide-y"></ul>
+    <div class="space-y-2 pt-2 border-t">
+      <input id="voice-id-input" type="text" placeholder="Voice name (optional)"
+             class="w-full border rounded p-2 text-sm" />
+      <input id="voice-file-input" type="file" accept="audio/*"
+             class="w-full border rounded p-2 text-sm" />
+      <select id="clone-model-select" class="w-full border rounded p-2 text-sm"></select>
+      <button id="clone-btn" class="w-full px-3 py-2 rounded text-white bg-emerald-600 hover:bg-emerald-700 text-sm disabled:bg-gray-400">
+        Clone voice from clip (&lt; 30s)
+      </button>
+    </div>
+  </div>
+
+  <div class="bg-white p-4 rounded-lg shadow space-y-3">
+    <h2 class="font-semibold">Generate</h2>
+    <textarea id="text-input" rows="4" class="w-full border rounded p-2"
+      placeholder="Enter text to speak...">Hello world. This is pocket-tts-adapter.</textarea>
+    <select id="model-select" class="w-full border rounded p-2 text-sm"></select>
+    <select id="voice-select" class="w-full border rounded p-2 text-sm"></select>
+    <button id="generate-btn" class="w-full px-4 py-2 rounded text-white bg-blue-600 hover:bg-blue-700 disabled:bg-gray-400">
+      <span id="generate-text">Generate audio</span>
+    </button>
+  </div>
+
+  <div id="status" class="hidden flex items-center space-x-2 text-sm">
+    <div id="status-spinner" class="spinner w-4 h-4 border-2 border-blue-600 border-t-transparent rounded-full"></div>
+    <span id="status-text"></span>
+  </div>
+
+  <div id="audio-section" class="hidden bg-white p-4 rounded-lg shadow">
+    <h3 class="font-semibold mb-2">Generated audio</h3>
+    <audio id="audio" controls class="w-full"></audio>
+    <a id="download-link" class="text-blue-600 text-sm hover:underline block mt-2">Download</a>
+  </div>
+</div>
+
+<script>
+  const voiceList = document.getElementById('voice-list');
+  const modelSelect = document.getElementById('model-select');
+  const voiceSelect = document.getElementById('voice-select');
+  const voiceIdInput = document.getElementById('voice-id-input');
+  const voiceFileInput = document.getElementById('voice-file-input');
+  const cloneModelSelect = document.getElementById('clone-model-select');
+  const cloneBtn = document.getElementById('clone-btn');
+  const textInput = document.getElementById('text-input');
+  const generateBtn = document.getElementById('generate-btn');
+  const generateText = document.getElementById('generate-text');
+  const status = document.getElementById('status');
+  const statusText = document.getElementById('status-text');
+  const statusSpinner = document.getElementById('status-spinner');
+  const audioSection = document.getElementById('audio-section');
+  const audio = document.getElementById('audio');
+  const downloadLink = document.getElementById('download-link');
+
+  let modelInfo = null; // { fast: {language, model_key, workers}, quality: {...} }
+  let latestVoices = []; // cached /voices payload, re-rendered on tier change
+
+  function showStatus(message, isLoading) {
+    statusText.textContent = message;
+    statusSpinner.style.display = isLoading ? 'block' : 'none';
+    status.classList.remove('hidden');
+  }
+  function hideStatus() {
+    status.classList.add('hidden');
+  }
+
+  async function errorDetail(res) {
+    try {
+      return (await res.json()).detail || res.statusText;
+    } catch {
+      return res.statusText;
+    }
+  }
+
+  function isSingleModelMode() {
+    return modelInfo.fast.model_key === modelInfo.quality.model_key;
+  }
+
+  function currentTier() {
+    return isSingleModelMode() ? 'fast' : modelSelect.value;
+  }
+
+  function renderModelSelect() {
+    modelSelect.innerHTML = '';
+    for (const tier of ['fast', 'quality']) {
+      const opt = document.createElement('option');
+      opt.value = tier;
+      opt.textContent = `${tier} — ${modelInfo[tier].model_key}`;
+      modelSelect.appendChild(opt);
+    }
+    modelSelect.value = 'fast';
+    modelSelect.classList.toggle('hidden', isSingleModelMode());
+
+    cloneModelSelect.innerHTML = '';
+    const bothOpt = document.createElement('option');
+    bothOpt.value = 'all';
+    bothOpt.textContent = 'both models';
+    cloneModelSelect.appendChild(bothOpt);
+    for (const tier of ['fast', 'quality']) {
+      const opt = document.createElement('option');
+      opt.value = tier;
+      opt.textContent = `${tier} — ${modelInfo[tier].model_key}`;
+      cloneModelSelect.appendChild(opt);
+    }
+    cloneModelSelect.value = 'all';
+    cloneModelSelect.classList.toggle('hidden', isSingleModelMode());
+  }
+
+  function renderVoiceList(voices) {
+    voiceList.innerHTML = '';
+    for (const v of voices) {
+      const li = document.createElement('li');
+      li.className = 'flex items-center justify-between py-1';
+      const label = document.createElement('span');
+      const detail = v.source === 'cloned' ? `cloned · ${v.models.join(', ')}` : v.source;
+      label.innerHTML = `${v.id} <span class="text-gray-400">(${detail})</span>`;
+      li.appendChild(label);
+      if (v.source === 'cloned') {
+        const del = document.createElement('button');
+        del.textContent = 'Delete';
+        del.className = 'text-red-600 hover:underline text-xs';
+        del.onclick = () => deleteVoice(v.id);
+        li.appendChild(del);
+      }
+      voiceList.appendChild(li);
+    }
+  }
+
+  function renderVoiceSelect() {
+    const tierModelKey = modelInfo[currentTier()].model_key;
+    const previouslySelected = voiceSelect.value;
+    voiceSelect.innerHTML = '';
+
+    for (const v of latestVoices) {
+      const available = v.models.includes(tierModelKey);
+      const opt = document.createElement('option');
+      opt.value = v.id;
+      opt.textContent = available
+        ? `${v.id} (${v.source})`
+        : `${v.id} (${v.source}) — not cloned for this model`;
+      opt.disabled = !available;
+      voiceSelect.appendChild(opt);
+    }
+
+    const stillAvailable = latestVoices.some(
+      (v) => v.id === previouslySelected && v.models.includes(tierModelKey)
+    );
+    if (stillAvailable) {
+      voiceSelect.value = previouslySelected;
+    } else {
+      const firstAvailable = Array.from(voiceSelect.options).find((o) => !o.disabled);
+      if (firstAvailable) voiceSelect.value = firstAvailable.value;
+    }
+  }
+
+  async function refreshVoices() {
+    const res = await fetch('/voices');
+    const { voices } = await res.json();
+    latestVoices = voices;
+    renderVoiceList(voices);
+    renderVoiceSelect();
+  }
+
+  async function init() {
+    try {
+      const res = await fetch('/health');
+      if (!res.ok) throw new Error(await errorDetail(res));
+      const health = await res.json();
+      modelInfo = health.models;
+      renderModelSelect();
+      await refreshVoices();
+    } catch (err) {
+      showStatus(`Error: ${err.message}`, false);
+    }
+  }
+
+  modelSelect.addEventListener('change', renderVoiceSelect);
+
+  async function deleteVoice(id) {
+    const res = await fetch(`/voices/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    if (!res.ok) {
+      showStatus(`Error: ${await errorDetail(res)}`, false);
+      return;
+    }
+    refreshVoices();
+  }
+
+  cloneBtn.addEventListener('click', async () => {
+    const file = voiceFileInput.files[0];
+    if (!file) {
+      showStatus('Choose an audio clip first.', false);
+      setTimeout(hideStatus, 2000);
+      return;
+    }
+    const form = new FormData();
+    form.append('audio', file);
+    const id = voiceIdInput.value.trim();
+    if (id) form.append('id', id);
+    if (!isSingleModelMode()) form.append('model', cloneModelSelect.value);
+
+    cloneBtn.disabled = true;
+    showStatus('Cloning voice...', true);
+    try {
+      const res = await fetch('/voices', { method: 'POST', body: form });
+      if (!res.ok) throw new Error(await errorDetail(res));
+      voiceIdInput.value = '';
+      voiceFileInput.value = '';
+      await refreshVoices();
+      hideStatus();
+    } catch (err) {
+      showStatus(`Error: ${err.message}`, false);
+    } finally {
+      cloneBtn.disabled = false;
+    }
+  });
+
+  generateBtn.addEventListener('click', async () => {
+    const text = textInput.value.trim();
+    const voice = voiceSelect.value;
+    if (!text || !voice) {
+      showStatus('Enter text and pick a voice.', false);
+      setTimeout(hideStatus, 2000);
+      return;
+    }
+
+    generateBtn.disabled = true;
+    generateText.textContent = 'Generating...';
+    showStatus('Generating speech...', true);
+    audioSection.classList.add('hidden');
+
+    const tier = currentTier();
+    const body = isSingleModelMode() ? { text, voice } : { text, voice, model: tier };
+
+    const start = performance.now();
+    try {
+      const res = await fetch('/synthesize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) throw new Error(await errorDetail(res));
+
+      const durationMs = Number(res.headers.get('X-Duration-Ms') || 0);
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      audio.src = url;
+      downloadLink.href = url;
+      downloadLink.download = `${voice}-${tier}.wav`;
+      audioSection.classList.remove('hidden');
+
+      const elapsedSec = (performance.now() - start) / 1000;
+      const speed = durationMs ? (durationMs / 1000 / elapsedSec).toFixed(1) : '?';
+      showStatus(
+        `Generated ${(durationMs / 1000).toFixed(1)}s of audio in ${elapsedSec.toFixed(2)}s (${speed}x real-time)`,
+        false
+      );
+    } catch (err) {
+      showStatus(`Error: ${err.message}`, false);
+    } finally {
+      generateBtn.disabled = false;
+      generateText.textContent = 'Generate audio';
+    }
+  });
+
+  init();
+</script>
+</body>
+</html>
