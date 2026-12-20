@@ -31,6 +31,7 @@ import threading
 import time
 from pathlib import Path
 
+import pocket_tts_adapter  # noqa: F401  -- first: blocks triton before torch loads
 import torch
 
 from pocket_tts import TTSModel

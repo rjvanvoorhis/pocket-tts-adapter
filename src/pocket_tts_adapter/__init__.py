@@ -5,6 +5,18 @@ scaled across a pool of model replicas. See `app.py` for the routes.
 
 from __future__ import annotations
 
+import sys
+
+# Block triton before anything imports torch. The CPU-only torch pin in
+# pyproject.toml keeps it out of `uv sync`/`uv run` installs, but
+# [tool.uv.sources] is ignored by pip, and an existing environment may
+# already have CUDA torch or torchao. Importing triton's C extension
+# re-enables the GIL on free-threaded Python, which serializes the replica
+# pool. This service never uses a GPU, and torch treats an ImportError here
+# as "triton not installed". setdefault keeps a triton that was already
+# imported.
+sys.modules.setdefault("triton", None)  # type: ignore[arg-type]
+
 import argparse
 import dataclasses
 import logging
