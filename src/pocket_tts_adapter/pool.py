@@ -14,6 +14,7 @@ import copy
 import itertools
 import logging
 import queue
+import sys
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import TypeVar
@@ -96,6 +97,22 @@ class ModelPool:
                 "torch intra-op threads is %d, not 1; expect roughly half the "
                 "throughput from %d replicas contending over the same cores",
                 torch.get_num_threads(),
+                settings.workers,
+            )
+        # Replicas only run in parallel on a free-threaded interpreter with
+        # the GIL actually off. Any extension module that doesn't declare
+        # free-threading support re-enables it at import -- notably triton,
+        # which the CUDA torch wheel drags in (hence the CPU-only torch pin
+        # in pyproject.toml). With the GIL on, the pool serializes on Python
+        # dispatch: both tiers collapse to the same ~0.5x real-time per
+        # replica regardless of model size.
+        gil_check = getattr(sys, "_is_gil_enabled", None)
+        if gil_check is None or gil_check():
+            logger.warning(
+                "the GIL is enabled; %d replicas will serialize instead of "
+                "running in parallel. Run on free-threaded Python and check "
+                "for a module that re-enabled it (e.g. triton from a CUDA "
+                "torch build; run with -W default to see which)",
                 settings.workers,
             )
         logger.info("loaded %d model replica(s)", len(instances))
