@@ -130,9 +130,12 @@ class ModelPool:
         turn rather than failing.
         """
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(self._executor, self._run_sync, fn)
+        return await loop.run_in_executor(self._executor, self.run_sync, fn)
 
-    def _run_sync(self, fn: Callable[[TTSModel], T]) -> T:
+    def run_sync(self, fn: Callable[[TTSModel], T]) -> T:
+        """`run` for a caller that already has its own thread: blocks it until
+        a replica is free.
+        """
         instance = self._queue.get()
         try:
             return fn(instance)

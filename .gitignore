@@ -12,3 +12,5 @@ wheels/
 # Cloned voice states (local, per-deployment)
 data/
 sample-data/
+# A cluster member's settings, including the shared token
+cluster.env

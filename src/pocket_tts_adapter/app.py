@@ -5,7 +5,10 @@ endpoint, both backed by one `ModelPool` per quality tier. See `pool.py`,
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
+import functools
+import hashlib
 import logging
 import tempfile
 from collections.abc import AsyncIterator
@@ -13,8 +16,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
 
-import torch
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel
 
@@ -22,9 +24,10 @@ from pocket_tts import TTSModel
 from pocket_tts.models.model_state import export_model_state
 
 from pocket_tts_adapter.audio import duration_ms, encode_wav
+from pocket_tts_adapter.cluster import LOCAL, Clip, Hub, Task, VoiceRef, create_member_app
 from pocket_tts_adapter.config import Settings
 from pocket_tts_adapter.pool import ModelPool
-from pocket_tts_adapter.text import chunk_for_model
+from pocket_tts_adapter.render import fingerprint, render_utterance
 from pocket_tts_adapter.voice_cache import VoiceStateCache
 from pocket_tts_adapter.voices import (
     BuiltinVoice,
@@ -44,6 +47,16 @@ STATIC_DIR = Path(__file__).parent / "static"
 _VOICE_INPUT_ERRORS = (ValueError, FileNotFoundError, RuntimeError)
 
 _TIERS = ("fast", "quality")
+
+_REAP_INTERVAL_S = 2.0
+
+
+class VoiceInputError(Exception):
+    """The voice's state couldn't be loaded (a 400)."""
+
+
+class GenerationError(Exception):
+    """pocket-tts failed while generating (a 502)."""
 
 
 class SynthesizeRequest(BaseModel):
@@ -83,6 +96,71 @@ def _model_key(settings: Settings, language: str | None) -> str:
     return language
 
 
+def _render_task(
+    model: TTSModel, task: Task, voices: VoiceStore, cache: VoiceStateCache, sample_rate: int
+) -> Clip:
+    voice = task.voice
+    try:
+        state = cache.get(voice.model_key, voice.id)
+        if state is None:
+            # Built-ins resolve through pocket-tts's own name lookup in
+            # get_state_for_audio_prompt -- model-agnostic audio prompts,
+            # not a per-model derived state.
+            source = (
+                voice.id
+                if voices.is_builtin(voice.id)
+                else voices.path_for(voice.id, voice.model_key)
+            )
+            if source is None:
+                raise FileNotFoundError(f"voice {voice.id!r} was deleted")
+            state = model.get_state_for_audio_prompt(source, truncate=True)
+            cache.put(voice.model_key, voice.id, state)
+    except _VOICE_INPUT_ERRORS as exc:
+        raise VoiceInputError(str(exc)) from exc
+
+    try:
+        audio = render_utterance(model, state, task.text)
+    except RuntimeError as exc:
+        raise GenerationError(str(exc)) from exc
+    return Clip(encode_wav(audio, sample_rate), duration_ms(audio, sample_rate))
+
+
+async def _consume(
+    hub: Hub, pool: ModelPool, tiers: set[str], voices: VoiceStore, cache: VoiceStateCache
+) -> None:
+    """One local replica's share of the queue. Must never die: a dead one is a
+    silently lost replica.
+    """
+    while True:
+        task = await hub.take(tiers, LOCAL)
+        render = functools.partial(
+            _render_task, task=task, voices=voices, cache=cache, sample_rate=pool.sample_rate
+        )
+        try:
+            clip = await pool.run(render)
+        except asyncio.CancelledError:
+            hub.fail_local(task, RuntimeError("shutting down"))
+            raise
+        except BaseException as exc:
+            hub.fail_local(task, exc)
+        else:
+            hub.complete(task.id, LOCAL, clip)
+
+
+async def _reap(hub: Hub) -> None:
+    while True:
+        await asyncio.sleep(_REAP_INTERVAL_S)
+        try:
+            hub.reap()
+        except Exception:
+            logger.exception("reaping lost segments failed")
+
+
+def _sha256_file(path: Path) -> str:
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
 def create_app(settings: Settings) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -109,7 +187,37 @@ def create_app(settings: Settings) -> FastAPI:
         model_keys = list(dict.fromkeys(app.state.model_keys[tier] for tier in _TIERS))
         app.state.voices = VoiceStore(settings.voices_dir, model_keys)
         app.state.voice_cache = VoiceStateCache(settings.voice_cache_size)
+
+        hub = app.state.hub = Hub()
+        # (path, mtime_ns, size) -> sha256, and (model_key, sha256) -> path for
+        # members to download.
+        app.state.voice_hashes = {}
+        app.state.voice_files = {}
+        background = [asyncio.create_task(_reap(hub))]
+        # One consumer per replica of each distinct pool, taking every tier
+        # that pool serves.
+        for language, pool in pools_by_language.items():
+            tiers = {tier for tier, lang in tier_languages.items() if lang == language}
+            background += [
+                asyncio.create_task(
+                    _consume(hub, pool, tiers, app.state.voices, app.state.voice_cache)
+                )
+                for _ in range(pool.total)
+            ]
+        if settings.cluster_port is not None:
+            assert settings.cluster_token is not None
+            app.state.member_app = create_member_app(
+                hub,
+                token=settings.cluster_token,
+                fingerprint=fingerprint(settings),
+                model_keys=app.state.model_keys,
+                voice_file=app.state.voice_files.get,
+                sample_rate={tier: pool.sample_rate for tier, pool in app.state.pools.items()},
+            )
         yield
+        for job in background:
+            job.cancel()
+        await asyncio.gather(*background, return_exceptions=True)
         for pool in pools_by_language.values():
             pool.shutdown()
 
@@ -120,22 +228,42 @@ def create_app(settings: Settings) -> FastAPI:
         pools: dict[str, ModelPool] = app.state.pools
         model_keys: dict[str, str] = app.state.model_keys
         languages: dict[str, str | None] = app.state.languages
+        hub: Hub = app.state.hub
+        clustered = settings.cluster_port is not None
+        members = hub.members()
+        member_slots = sum(m["slots"] for m in members if not m["draining"])
+
+        def workers(tier: str) -> dict:
+            total = pools[tier].total
+            if clustered:
+                # Fixed spare capacity rather than the live replica count:
+                # callers read this once per job, and a member that joins
+                # later still needs segments to take. The excess waits in the
+                # queue.
+                total = max(settings.cluster_capacity, total + member_slots)
+            return {"total": total, "busy": hub.running(tier)}
+
         # Top-level "workers" and "language" describe the FAST tier and stay
         # at their pre-tiering keys for backward compatibility -- notably
         # rust-book-converter reads top-level workers.total for its
         # max_concurrency.
-        fast_pool = pools["fast"]
         return {
             "status": "ok",
             "language": languages["fast"],
-            "workers": {"total": fast_pool.total, "busy": fast_pool.busy},
+            "workers": workers("fast"),
             "models": {
                 tier: {
                     "language": languages[tier],
                     "model_key": model_keys[tier],
-                    "workers": {"total": pools[tier].total, "busy": pools[tier].busy},
+                    "workers": workers(tier),
                 }
                 for tier in _TIERS
+            },
+            "cluster": {
+                "enabled": clustered,
+                "local_slots": pools["fast"].total,
+                "queued": {tier: hub.queued(tier) for tier in _TIERS},
+                "members": members,
             },
         }
 
@@ -229,7 +357,7 @@ def create_app(settings: Settings) -> FastAPI:
         return Response(status_code=204)
 
     @app.post("/synthesize")
-    async def synthesize(body: SynthesizeRequest) -> Response:
+    async def synthesize(body: SynthesizeRequest, request: Request) -> Response:
         if not body.text.strip():
             raise HTTPException(400, "text must not be empty")
 
@@ -237,50 +365,50 @@ def create_app(settings: Settings) -> FastAPI:
         if not voices.exists(body.voice):
             raise HTTPException(404, f"unknown voice: {body.voice}")
 
-        pool: ModelPool = app.state.pools[body.model]
         model_key: str = app.state.model_keys[body.model]
-        cache: VoiceStateCache = app.state.voice_cache
-        state = cache.get(model_key, body.voice)
-        if state is None:
-            if voices.is_builtin(body.voice):
-                # Built-ins resolve through pocket-tts's own name lookup in
-                # get_state_for_audio_prompt -- model-agnostic audio prompts,
-                # not a per-model derived state.
-                source = body.voice
-            else:
-                source = voices.path_for(body.voice, model_key)
-                if source is None:
-                    available = voices.available_models(body.voice)
-                    raise HTTPException(
-                        400,
-                        f"voice {body.voice!r} has no state for the {body.model!r} tier "
-                        f"(model {model_key!r}); available for: {', '.join(available) or 'none'}. "
-                        "Re-upload the voice to add this model.",
-                    )
-            try:
-                state = await pool.run(
-                    lambda model: model.get_state_for_audio_prompt(source, truncate=True)
+        sha256: str | None = None  # built-in
+        if not voices.is_builtin(body.voice):
+            path = voices.path_for(body.voice, model_key)
+            if path is None:
+                available = voices.available_models(body.voice)
+                raise HTTPException(
+                    400,
+                    f"voice {body.voice!r} has no state for the {body.model!r} tier "
+                    f"(model {model_key!r}); available for: {', '.join(available) or 'none'}. "
+                    "Re-upload the voice to add this model.",
                 )
-            except _VOICE_INPUT_ERRORS as exc:
+            # Members fetch the coordinator's file by hash: the same voice
+            # name is not the same voice file on every machine.
+            try:
+                stat = path.stat()
+                key = (path, stat.st_mtime_ns, stat.st_size)
+                sha256 = app.state.voice_hashes.get(key)
+                if sha256 is None:
+                    sha256 = await asyncio.to_thread(_sha256_file, path)
+                    app.state.voice_hashes[key] = sha256
+            except FileNotFoundError as exc:
                 raise HTTPException(400, str(exc)) from exc
-            cache.put(model_key, body.voice, state)
+            app.state.voice_files[(model_key, sha256)] = path
 
-        # Chunked here rather than inside generate_audio: pocket-tts only warns
-        # about a chunk that exceeds the budget and generates it anyway, which
-        # the 18M model turns into garble (see `text.py`).
-        def render(model: TTSModel) -> torch.Tensor:
-            chunks = chunk_for_model(model, body.text)
-            return torch.cat([model.generate_audio(state, chunk) for chunk in chunks], dim=0)
-
+        hub: Hub = app.state.hub
+        task = hub.submit(body.model, body.text, VoiceRef(body.voice, model_key, sha256))
         try:
-            audio = await pool.run(render)
-        except RuntimeError as exc:
+            while not task.future.done():
+                await asyncio.wait({task.future}, timeout=1.0)
+                if not task.future.done() and await request.is_disconnected():
+                    return Response(status_code=499)
+            clip = task.future.result()
+        except VoiceInputError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except GenerationError as exc:
             raise HTTPException(502, f"generation failed: {exc}") from exc
+        finally:
+            hub.cancel(task)  # a no-op once finished
 
         return Response(
-            content=encode_wav(audio, pool.sample_rate),
+            content=clip.wav,
             media_type="audio/wav",
-            headers={"X-Duration-Ms": str(duration_ms(audio, pool.sample_rate))},
+            headers={"X-Duration-Ms": str(clip.duration_ms)},
         )
 
     @app.get("/demo", response_class=HTMLResponse)

@@ -48,7 +48,7 @@ and generate speech with it, or use the API directly.
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /health` | `{"status": "ok", "language": "...", "workers": {"total": N, "busy": k}, "models": {"fast": {"language": ..., "model_key": ..., "workers": {...}}, "quality": {...}}}`. Top-level `language`/`workers` describe the fast tier, kept for backward compatibility. |
+| `GET /health` | `{"status": "ok", "language": "...", "workers": {"total": N, "busy": k}, "models": {"fast": {"language": ..., "model_key": ..., "workers": {...}}, "quality": {...}}, "cluster": {...}}`. Top-level `language`/`workers` describe the fast tier, kept for backward compatibility. `busy` counts that tier's segments being rendered, by this machine or a member; with clustering on, `total` is the advertised capacity rather than a replica count (see [Cluster](#cluster)). |
 | `GET /voices` | `{"voices": [{"id": "alba", "source": "builtin"}, ...]}` |
 | `POST /voices` | multipart: `audio` file (<30s, truncated if longer) + optional `id` + optional `model` form field (`fast` \| `quality` \| `all`, default `all`) choosing which model(s) the voice is cloned for. `201` `{"id": "...", "source": "cloned", "models": ["english_18m_2026-10", "english"]}`; a voice cloned for one model is only usable on that tier until re-uploaded. |
 | `DELETE /voices/{id}` | Removes a cloned voice (every model's bucket file, plus the saved source audio). Built-in voices can't be deleted. |
@@ -87,6 +87,83 @@ model was the 18M one) with a warning logged naming the file. If a voice was
 actually cloned under a different model (e.g. a service previously run with
 `--language english`), move its file into that model's bucket by hand after
 the warning tells you where it landed.
+
+## Cluster
+
+Other machines can join a running service to add throughput, and leave again at
+any time. The caller keeps talking to one adapter.
+
+The **coordinator** is the normal service with `POCKET_TTS_CLUSTER_PORT` set.
+Every `/synthesize` goes into one queue, which its own replicas and the members
+both take from, first free first. Members are reached on that second port,
+with a shared token; the API stays on its own port, which can remain loopback
+only.
+
+A **member** (`POCKET_TTS_JOIN` set) starts no HTTP server. Each of its
+replicas long-polls the coordinator for a segment, renders it and posts the WAV
+back, so the member only needs to be able to reach the coordinator, not the
+other way round. Cloned voices are downloaded from the coordinator and matched
+by hash; a member never uses its own `voices_dir`.
+
+A member that crashes, sleeps or fails a render doesn't fail the request: the
+segment is queued again, and after a render error (or three losses) only the
+coordinator's own replicas will take it. Restarting the coordinator still fails
+whatever it was rendering; members rejoin by themselves.
+
+**Every machine must run the same commit**, with the same model languages and
+quantize setting. A member that differs is refused at join.
+
+| Variable | Default | Set on | Meaning |
+|---|---|---|---|
+| `POCKET_TTS_CLUSTER_PORT` | unset | coordinator | Accept members on this port. Unset: clustering off |
+| `POCKET_TTS_CLUSTER_HOST` | `0.0.0.0` | coordinator | Bind host of the member API |
+| `POCKET_TTS_CLUSTER_CAPACITY` | `32` | coordinator | `workers.total` advertised per tier while clustering is on. Callers may read it once per job, so it is fixed and leaves room for members that join later; the excess waits in the queue |
+| `POCKET_TTS_JOIN` | unset | member | The coordinator's member URL |
+| `POCKET_TTS_MEMBER_NAME` | hostname | member | Name shown in `/health` |
+| `POCKET_TTS_MEMBER_CACHE_DIR` | `./data/member-voices` | member | Where downloaded voice files are kept |
+| `POCKET_TTS_CLUSTER_TOKEN` | unset | both | Shared secret, at least 16 characters. Environment only; there is no flag |
+
+Each has a flag of the same name (`--cluster-port`, `--join`, and so on) except
+the token. `--cluster-port` and `--join` can't be combined, and neither works
+with `--config`.
+
+The token crosses the LAN in plain HTTP, so **never expose the member port to
+the internet**.
+
+### Starting a member
+
+```sh
+# cluster.env (git-ignored):
+#   POCKET_TTS_JOIN=http://192.168.0.200:8001
+#   POCKET_TTS_CLUSTER_TOKEN=...
+#   POCKET_TTS_WORKERS=4
+uv run --env-file cluster.env pocket-tts-adapter
+```
+
+### Leaving
+
+Press Ctrl-C once (or send SIGTERM): the member takes no more work, finishes
+the segments it has, and exits. Press it again to leave now; its segments go
+back into the queue at once. A member that just disappears is dropped after 20
+seconds. A member also leaves by itself, with exit code 1, after 5 renders in a
+row fail.
+
+### Reading `/health`
+
+```json
+"cluster": {"enabled": true, "local_slots": 4, "queued": {"fast": 0, "quality": 28},
+  "members": [{"name": "workstation", "slots": 4, "busy": 4, "completed": 120,
+               "last_seen_s": 1.2, "draining": false}]}
+```
+
+`local_slots` and `slots` are replicas per tier. `queued` is segments waiting
+for a free replica. For each member, `busy` is the segments it holds,
+`completed` the ones it has delivered, `last_seen_s` the time since its last
+heartbeat, and `draining` means it is leaving.
+
+`scripts/cluster_check.py` checks all of this end to end with real processes on
+`127.0.0.1`; the queue itself is covered by
+`uv run python -m unittest discover -s tests -v`.
 
 ## Benchmarking
 
