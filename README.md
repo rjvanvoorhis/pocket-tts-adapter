@@ -140,6 +140,21 @@ the internet**.
 uv run --env-file cluster.env pocket-tts-adapter
 ```
 
+### How many workers
+
+Too many workers make a machine slower, and the best number differs between
+machines, so measure it on each one before it joins:
+
+```sh
+uv run python scripts/tune_workers.py
+```
+
+It takes roughly 5 to 10 minutes, needs no server or token, and prints the
+`POCKET_TTS_WORKERS` line to put in `cluster.env`. Run it with nothing else
+heavy running. It tunes for the quality model; pass `--model fast` for the
+other one. Measured best on the quality model: 5 on a 6-core Ryzen 5 3600
+(5.8x, against 4.6x with the default 8), 4 on an 8-core i7-10870H laptop.
+
 ### Leaving
 
 Press Ctrl-C once (or send SIGTERM): the member takes no more work, finishes
