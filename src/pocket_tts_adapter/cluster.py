@@ -34,6 +34,10 @@ PROTOCOL = 1
 LOCAL = "local"
 HEARTBEAT_S = 5.0  # members send one this often
 MEMBER_TIMEOUT_S = 20.0  # silent this long: gone
+# How long the member API keeps an idle connection open. Must be well above
+# HEARTBEAT_S: uvicorn's default is also 5 s, so it would close the connection
+# just as the next heartbeat is sent on it.
+KEEP_ALIVE_S = 60
 LEASE_GRACE_S = 15.0  # a lease older than this must appear in heartbeats
 LEASE_MAX_S = 600.0  # a render longer than this is stuck
 POLL_S = 20.0  # long-poll length

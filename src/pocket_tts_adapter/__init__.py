@@ -30,6 +30,7 @@ import uvicorn
 from fastapi import FastAPI
 
 from pocket_tts_adapter.app import create_app
+from pocket_tts_adapter.cluster import KEEP_ALIVE_S
 from pocket_tts_adapter.config import Settings
 
 logger = logging.getLogger(__name__)
@@ -172,6 +173,7 @@ async def _serve_both(
             app.state.member_app,
             lifespan="off",
             access_log=False,
+            timeout_keep_alive=KEEP_ALIVE_S,
             timeout_graceful_shutdown=2,
         )
     )
